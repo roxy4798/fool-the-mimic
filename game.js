@@ -69,11 +69,13 @@ let PANEL = { x: 982, y: 98, w: 270, h: 594 };
 let bgGame = null, bgMenu = null;
 
 function resize() {
+  const old = { ...ARENA }, wasPortrait = portrait, oldH = H;
   portrait = innerWidth / innerHeight < 0.92;
   if (portrait) {
-    W = 760; H = 1180;
-    ARENA = { x: 24, y: 162, w: 712, h: 706 };
-    PANEL = { x: 24, y: 884, w: 712, h: 272 };
+    /* tall phones get a tall stage, not a letterbox (aspect, capped) */
+    W = 760; H = clamp(Math.round(760 * innerHeight / innerWidth), 1180, 1520);
+    PANEL = { x: 24, y: H - 316, w: 712, h: 292 };
+    ARENA = { x: 24, y: 208, w: 712, h: PANEL.y - 224 };
   } else {
     W = 1280; H = 720;
     ARENA = { x: 28, y: 98, w: 936, h: 594 };
@@ -84,19 +86,30 @@ function resize() {
   stage.style.height = Math.floor(H * s) + 'px';
   stage.style.fontSize = (16 * s) + 'px';
   stage.classList.toggle('portrait', portrait);
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  canvas.width = Math.round(W * s * dpr);
-  canvas.height = Math.round(H * s * dpr);
+  /* cap the TOTAL scale: a 1920x1080 DPR-2 screen does not need a 3840x2160
+     canvas plus two full-size background buffers */
+  const scale = Math.min(2, s * Math.min(2, window.devicePixelRatio || 1));
+  canvas.width = Math.round(W * scale);
+  canvas.height = Math.round(H * scale);
   bgGame = null; bgMenu = null;
-  if (typeof player !== 'undefined' && player) {
-    for (const e of [player, mimic]) {
-      e.x = clamp(e.x, ARENA.x + 30, ARENA.x + ARENA.w - 30);
-      e.y = clamp(e.y, ARENA.y + 34, ARENA.y + ARENA.h - 30);
-    }
-    for (const o of orbs) {
-      o.x = clamp(o.x, ARENA.x + 44, ARENA.x + ARENA.w - 44);
-      o.y = clamp(o.y, ARENA.y + 52, ARENA.y + ARENA.h - 44);
-    }
+  const dash = document.getElementById('dashBtn');
+  if (dash) {
+    /* arena corner in BOTH orientations: in landscape the stage's right
+       edge is the brain panel, and DASH must never sit on the field notes */
+    dash.style.bottom = Math.round((H - ARENA.y - ARENA.h + 14) * s) + 'px';
+    dash.style.right = Math.round((W - ARENA.x - ARENA.w + 14) * s) + 'px';
+  }
+  if (typeof player !== 'undefined' && player && (portrait !== wasPortrait || H !== oldH)) {
+    /* remap the match by arena fraction, never clamp it into a corner:
+       two stars must stay two stars, and the guess must be asked again */
+    const move = e => {
+      e.x = ARENA.x + clamp((e.x - old.x) / old.w, 0.04, 0.96) * ARENA.w;
+      e.y = ARENA.y + clamp((e.y - old.y) / old.h, 0.05, 0.95) * ARENA.h;
+    };
+    [player, mimic, ...orbs, ...poppers].forEach(move);
+    floaters = []; rings = []; ghosts = [];
+    if (orbs.length && state !== 'menu' && state !== 'ended') makePrediction();
+    updateDashButton();
   }
 }
 addEventListener('resize', resize);
@@ -108,7 +121,8 @@ const SETTINGS_KEY = 'fool-the-mimic:settings:v1';
 
 function freshModel() {
   return {
-    samples: 0,
+    samples: 0,      // lifetime choices, for display only (never decayed)
+    effSamples: 0,   // decayed effective choices the scorer actually uses
     transitions: Array.from({ length: 9 }, () => Array(9).fill(0)),
     zoneVisits: Array(9).fill(0),
     colourPicks: { coral: 0, teal: 0, berry: 0 },
@@ -121,16 +135,30 @@ function freshModel() {
   };
 }
 let model = freshModel();
+function validModel(m) {
+  const num = v => Number.isFinite(v) && v >= 0;
+  const arr = (a, n) => Array.isArray(a) && a.length === n && a.every(num);
+  return m && typeof m === 'object' && Number.isInteger(m.samples) && m.samples >= 0
+    && (m.effSamples == null || num(m.effSamples))
+    && Array.isArray(m.transitions) && m.transitions.length === 9 && m.transitions.every(r => arr(r, 9))
+    && arr(m.zoneVisits, 9) && m.zoneVisits.every(Number.isInteger) && arr(m.rankPicks, 4)
+    && m.colourPicks && STAR_COLOURS.every(c => num(m.colourPicks[c.id]))
+    && ['nearestPicks','leftPicks','rightPicks','goldOffered','goldPicks','lifetimeCorrect',
+        'lifetimeResolved','calibCorrect','calibSum'].every(k => num(m[k]));
+}
 try {
   const saved = JSON.parse(localStorage.getItem(MODEL_KEY) || 'null');
-  if (saved && Array.isArray(saved.transitions) && saved.transitions.length === 9) model = Object.assign(freshModel(), saved);
-} catch (e) { /* private mode etc. — the Mimic simply starts innocent */ }
+  if (validModel(saved)) {
+    model = Object.assign(freshModel(), saved);
+    if (saved.effSamples == null) model.effSamples = model.samples;  // pre-decay save
+  }
+} catch (e) { /* private mode, or a damaged save — the Mimic starts innocent */ }
 function saveModel() { try { localStorage.setItem(MODEL_KEY, JSON.stringify(model)); } catch (e) {} }
 
 let best = 0;
 try { best = parseInt(localStorage.getItem(BEST_KEY) || '0', 10) || 0; } catch (e) {}
 let settings = { calm: matchMedia('(prefers-reduced-motion: reduce)').matches, muted: false };
-try { settings = Object.assign(settings, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch (e) {}
+try { const q = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'); if (q && typeof q === 'object') for (const k of ['calm','muted']) if (typeof q[k] === 'boolean') settings[k] = q[k]; } catch (e) {}
 function saveSettings() { try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (e) {} }
 
 const zoneOf = (x, y) => {
@@ -138,12 +166,22 @@ const zoneOf = (x, y) => {
   const cy = clamp(Math.floor((y - ARENA.y) / ARENA.h * 3), 0, 2);
   return cy * 3 + cx;
 };
-const nearestRate = () => model.samples ? model.nearestPicks / model.samples : 0.62;
+const nearestRate = () => model.effSamples ? model.nearestPicks / model.effSamples : 0.62;
+/* The brain panel's heatmap: destination marginal of the very transition
+   table the scorer reads (decayed x0.96 per choice), summed over where you
+   came from. Not lifetime zoneVisits — old habits the model has forgotten
+   must not stay painted on its brain. The scorer itself uses the single
+   row for the zone you are in; this is that table, summarised. */
+function zoneHeat() {
+  const heat = Array(9).fill(0);
+  for (const row of model.transitions) for (let i = 0; i < 9; i++) heat[i] += row[i];
+  return heat;
+}
 
 function favouriteColour() {
   let top = null;
   for (const c of STAR_COLOURS) if (!top || model.colourPicks[c.id] > model.colourPicks[top.id]) top = c;
-  return model.colourPicks[top.id] >= 3 ? top : null;
+  return model.colourPicks[top.id] >= 2.5 ? top : null;  // decayed: about three recent picks
 }
 
 /* Score every star by how likely this player is to take it, then commit to
@@ -165,7 +203,7 @@ function makePrediction() {
     dist(player.x, player.y, a.x, a.y) - dist(player.x, player.y, b.x, b.y));
   const ranks = {};
   byDistance.forEach((o, i) => { ranks[o.id] = Math.min(3, i); });
-  const wRank = Math.min(2.0, model.samples / 8);      // "you always take the second-nearest"
+  const wRank = Math.min(2.0, model.effSamples / 8);      // "you always take the second-nearest"
   const scored = orbs.map(o => {
     const d = dist(player.x, player.y, o.x, o.y);
     let s = wDist * (1 - d / diag) ** 1.6;
@@ -175,7 +213,7 @@ function makePrediction() {
       const left = o.x < ARENA.x + ARENA.w / 2;
       s += 0.3 * ((left ? model.leftPicks : model.rightPicks) / sideTotal);
     }
-    if (model.samples) s += wRank * (model.rankPicks[ranks[o.id]] / model.samples);
+    if (model.effSamples) s += wRank * (model.rankPicks[ranks[o.id]] / model.effSamples);
     if (o.gold) s += 0.25 + 0.85 * goldAppetite;
     s += 0.04 * rng();                                          // a moth is not a spreadsheet
     return { orb: o, s, d };
@@ -190,7 +228,7 @@ function makePrediction() {
      happened; the +2/+2 prior is six imaginary guesses at chance. */
   const chance = 1 / orbs.length;
   const softmax = clamp(exp[0] / exp.reduce((a, b) => a + b, 0), chance, 0.96);
-  const rawConfidence = chance + (softmax - chance) * (model.samples / (model.samples + 10));
+  const rawConfidence = chance + (softmax - chance) * (model.effSamples / (model.effSamples + 10));
   const calibration = clamp((model.calibCorrect + 2) / (model.calibSum + 2), 0.08, 1.3);
   const confidence = clamp(rawConfidence * calibration, 0.04, 0.94);
   prediction = {
@@ -211,7 +249,18 @@ function makePrediction() {
 function learnFromChoice(orb) {
   if (!prediction) return;
   const z = zoneOf(orb.x, orb.y);
-  model.samples++;
+  /* Slow forgetting, x0.96 per choice, predictive state only: a cumulative
+     model lets old habits outvote a player who changes, for ever. Roughly
+     the last 25 choices stay in charge; lifetime counters on screen stay
+     exact. Picked over a drift detector and online logistic regression in an
+     offline synthetic benchmark (see AI-DISCLOSURE.md). */
+  const D = 0.96;
+  model.effSamples *= D; model.nearestPicks *= D; model.leftPicks *= D; model.rightPicks *= D;
+  model.goldOffered *= D; model.goldPicks *= D; model.calibCorrect *= D; model.calibSum *= D;
+  for (const row of model.transitions) for (let i = 0; i < 9; i++) row[i] *= D;
+  for (let i = 0; i < 4; i++) model.rankPicks[i] *= D;
+  for (const c of STAR_COLOURS) model.colourPicks[c.id] *= D;
+  model.samples++; model.effSamples++;
   model.transitions[prediction.fromZone][z]++;
   model.zoneVisits[z]++;
   if (!orb.gold) model.colourPicks[orb.colour.id]++;
@@ -225,7 +274,7 @@ function learnFromChoice(orb) {
 function mimicNotes() {
   const notes = [];
   if (model.samples < 3) {
-    notes.push({ label: 'Still watching you…', value: model.samples + ' / 3' });
+    notes.push({ label: 'Still watching…', value: model.samples + ' / 3' });
     notes.push({ label: 'Default guess', value: 'NEAREST' });
     return notes;
   }
@@ -237,7 +286,7 @@ function mimicNotes() {
   const side = model.leftPicks + model.rightPicks;
   const leftPct = side ? model.leftPicks / side : 0.5;
   notes.push({ label: 'Drifts', value: leftPct > 0.58 ? 'LEFT' : leftPct < 0.42 ? 'RIGHT' : 'BOTH WAYS' });
-  notes.push(model.goldOffered
+  notes.push(model.goldOffered >= 0.5
     ? { label: 'Gold rush', value: Math.round(model.goldPicks / model.goldOffered * 100) + '%', hex: MUSTARD }
     : { label: 'Gold rush', value: 'UNTESTED' });
   return notes;
@@ -340,7 +389,7 @@ const AudioEngine = (() => {
     setIntensity(i) { intensity = i; },
     startMusic() {
       if (!ensure() || playing) return;
-      playing = true; step = 0; bar32 = 0; nextNoteAt = ac.currentTime + 0.06;
+      playing = true; nextNoteAt = ac.currentTime + 0.06;
       timer = setInterval(pump, 27); pump();
     },
     stopMusic() { playing = false; if (timer) clearInterval(timer); timer = null; },
@@ -403,9 +452,11 @@ const freshStats = () => ({ stars: 0, stars2: 0, fooled: 0, read: 0, resolved: 0
 
 function makeActor(x, y) {
   return { x, y, vx: 0, vy: 0, kx: 0, ky: 0, facing: 1, phase: 0, lookX: 0, lookY: 0,
-           dashT: 0, dashCd: 0, dashX: 1, dashY: 0, stun: 0, dizzy: 0, rest: 0, channel: 0, squash: 0 };
+           dashT: 0, dashCd: 0, dashX: 1, dashY: 0, stun: 0, dizzy: 0, rest: 0, channel: 0, squash: 0,
+           mood: '', moodT: 0 };
 }
 let player = makeActor(300, 400), mimic = makeActor(700, 400);
+const setMood = (a, mood, t) => { a.mood = mood; a.moodT = t || 0.55; };
 const mult = () => Math.min(4, 1 + Math.floor(combo / 4));
 const mult2 = () => Math.min(4, 1 + Math.floor(combo2 / 4));
 
@@ -505,6 +556,14 @@ function endRound() {
   const cells = mode === 'versus'
     ? [['Pip stars', stats.stars], ['Mimic stars', stats.stars2], ['Times fooled', stats.fooled], ['Best combo', '×' + Math.min(4, 1 + Math.floor(stats.bestCombo / 4))]]
     : [['Stars', stats.stars], ['Fooled it', stats.fooled], ['Stolen', stats.stolen], ['Best combo', '×' + Math.min(4, 1 + Math.floor(stats.bestCombo / 4))]];
+  /* your stub from the booth: only numbers this round really produced */
+  const fav = favouriteColour();
+  $('ticket').innerHTML = '<span>ADMIT ONE '
+    + (!stats.resolved ? 'UNREAD' : stats.read / stats.resolved <= 0.45 ? 'UNPREDICTABLE' : 'READABLE') + ' FOX</span>'
+    + '<b>' + (stats.resolved ? 'read ' + readPct + '%' : 'no clean read')
+    + ' · fooled it ' + stats.fooled + '× · pots ' + stats.snatched + '×'
+    + (fav ? ' · lately ' + fav.name.toLowerCase() : '')
+    + ' · ' + model.samples + ' ' + choiceWord(model.samples) + ' studied</b>';
   $('statGrid').innerHTML = cells.map(([k, v]) => '<div><dt>' + k + '</dt><dd>' + v + '</dd></div>').join('');
   setTimeout(() => { if (state === 'ended') { show('results', true); document.getElementById('againBtn').focus({ preventScroll: true }); } }, 650);
   announce('Round over. Score ' + score + '.');
@@ -522,10 +581,22 @@ function confetti(x, y, n, power) {
       w: rand(5, 10), h: rand(3, 6), round: rng() < 0.3 });
   }
 }
-function floater(x, y, text, colour, size) {
-  /* never stack two shouts on the same spot (STOLEN over "knew it.") */
-  for (let i = 0; i < 4 && floaters.some(f => Math.abs(f.x - x) < 110 && Math.abs(f.y - y) < 34); i++) y -= 36;
-  floaters.push({ x, y, text, colour: colour || PAPER, size: size || 26, t: 0, life: 1.05 });
+function floater(x, y, text, colour, size, prio) {
+  /* Priority 2 (FOOLED/SNATCHED/STOLEN) evicts what it would land on; scores
+     move instead of stacking; every shout is clamped inside the ring. */
+  size = size || 26; prio = prio || 1;
+  ctx.font = D(size);
+  const w = ctx.measureText(text).width + 16;
+  x = clamp(x, ARENA.x + w / 2 + 4, ARENA.x + ARENA.w - w / 2 - 4);
+  const hit = (f, yy) => Math.abs(f.x - x) < (f.w + w) / 2 && Math.abs(f.y - yy) < 38;
+  if (prio >= 2) floaters = floaters.filter(f => f.prio >= 2 || !hit(f, y));
+  for (const dy of [0, -40, 40, -80, 80, -120, 120]) {
+    const yy = clamp(y + dy, ARENA.y + size + 12, ARENA.y + ARENA.h - 14);
+    if (!floaters.some(f => hit(f, yy))) { y = yy; break; }
+    y = yy;
+  }
+  floaters.push({ x, y, w, text, colour: colour || PAPER, size, prio, t: 0, life: 1.05 });
+  if (floaters.length > 4) { const i = floaters.findIndex(f => f.prio < 2); floaters.splice(i < 0 ? 0 : i, 1); }
 }
 function announce(msg) { document.getElementById('liveRegion').textContent = msg; }
 
@@ -559,7 +630,7 @@ function collectStar(orb, who) {
          mask in 2P must never lose control because Pip scored */
       if (mode === 'solo') mimic.dizzy = Math.max(mimic.dizzy, 0.38);
       mimic.channel = 0;
-      floater(mimic.x, mimic.y - 66, 'FOOLED! +' + bonus, MUSTARD, 31);
+      floater(mimic.x, mimic.y - 66, 'FOOLED! +' + bonus, MUSTARD, 31, 2); setMood(player, 'proud'); setMood(mimic, 'shocked');
       confetti(mimic.x, mimic.y - 30, 18, 0.7);
       AudioEngine.fooled();
       if (!settings.calm) { hitstop = 0.045; shake = Math.max(shake, 4); }
@@ -569,13 +640,13 @@ function collectStar(orb, who) {
       const bonus = pot * frenzyMult; pot = 0; stats.snatched++;
       score += bonus;
       mimic.rest = Math.max(mimic.rest, 0.12); mimic.channel = 0;
-      floater(orb.x, orb.y - 78, 'SNATCHED! +' + bonus, MUSTARD, 32);
+      floater(orb.x, orb.y - 78, 'SNATCHED! +' + bonus, MUSTARD, 32, 2); setMood(player, 'proud', 0.7); setMood(mimic, 'shocked', 0.7);
       confetti(orb.x, orb.y, 34, 1.15);
       AudioEngine.fooled();
       if (!settings.calm) { hitstop = 0.045; shake = Math.max(shake, 4); }
     } else if (wasGuess) {
       mimic.rest = Math.max(mimic.rest, 0.12);
-      floater(mimic.x, mimic.y - 66, 'knew it.', MINT, 20);
+      floater(mimic.x, mimic.y - 66, 'knew it.', MINT, 20); setMood(mimic, 'smug', 0.45);
     }
     saveModel();
   } else {
@@ -588,7 +659,7 @@ function collectStar(orb, who) {
       if (wasGuess) {
         const bonus = Math.max(50, pot) * frenzyMult; pot = 0;
         score2 += bonus;
-        floater(mimic.x, mimic.y - 66, 'READ YOU! +' + bonus, MUSTARD, 28);
+        floater(mimic.x, mimic.y - 66, 'READ YOU! +' + bonus, MUSTARD, 28, 2); setMood(mimic, 'smug'); setMood(player, 'shocked');
         AudioEngine.fooled();
       } else AudioEngine.collect(combo2, orb.gold);
       confetti(orb.x, orb.y, 22, 0.9);
@@ -596,7 +667,7 @@ function collectStar(orb, who) {
       stats.stolen++;
       combo = Math.floor(combo / 2); comboT = combo ? 3.4 : 0;
       mimic.rest = 0.38; mimic.squash = 1;
-      floater(orb.x, orb.y - 36, pot > 0 ? 'POT STOLEN' : 'STOLEN', '#ffb3a3', 26);
+      floater(orb.x, orb.y - 36, pot > 0 ? 'POT STOLEN' : 'STOLEN', '#ffb3a3', 26, 2); setMood(player, 'shocked'); setMood(mimic, 'smug');
       pot = 0;   // hesitate too long and the moth banks your temptation
       confetti(orb.x, orb.y, 12, 0.6);
       AudioEngine.stolen();
@@ -604,13 +675,14 @@ function collectStar(orb, who) {
     }
     mimic.channel = 0;
   }
+  hintT = Math.min(hintT, 0.8);   // it taught its lesson; get off the stars
   topUpStars();
   makePrediction();
 }
 
 /* ---------------- input ---------------- */
 const keys = new Set();
-let pointer = null, touchSeen = false;
+let pointer = null, touchSeen = false, gaze = null;
 const GAME_CODES = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space', 'KeyW', 'KeyA', 'KeyS', 'KeyD'];
 addEventListener('keydown', e => {
   if (GAME_CODES.includes(e.code) && state !== 'menu') e.preventDefault();
@@ -638,7 +710,7 @@ function inputVector(who) {
     if (keys.has('KeyS') || (mode === 'solo' && keys.has('ArrowDown'))) y++;
     if (!x && !y && pointer) {
       const dx = pointer.x - player.x, dy = pointer.y - player.y, d = Math.hypot(dx, dy);
-      if (d > 16) { x = dx / d; y = dy / d; return { x, y }; }
+      if (d > 16) { const m = clamp((d - 16) / 90, 0.35, 1); return { x: dx / d * m, y: dy / d * m }; }
       return { x: 0, y: 0 };
     }
   } else {
@@ -664,10 +736,16 @@ function toLogical(e) {
 canvas.addEventListener('pointerdown', e => {
   AudioEngine.unlock();
   if (e.pointerType === 'touch') { touchSeen = true; updateDashButton(); }
-  if (state === 'playing') { pointer = toLogical(e); canvas.setPointerCapture(e.pointerId); }
+  if (state === 'playing' && !pointer) {
+    pointer = { ...toLogical(e), id: e.pointerId };
+    try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+  }
 });
-canvas.addEventListener('pointermove', e => { if (pointer) pointer = toLogical(e); });
-const endPointer = () => { pointer = null; };
+canvas.addEventListener('pointermove', e => {
+  if (state === 'menu') gaze = toLogical(e);       // the cast watches your cursor
+  else if (pointer && e.pointerId === pointer.id) pointer = { ...toLogical(e), id: e.pointerId };
+});
+const endPointer = e => { if (pointer && e.pointerId === pointer.id) pointer = null; };
 canvas.addEventListener('pointerup', endPointer);
 canvas.addEventListener('pointercancel', endPointer);
 
@@ -677,6 +755,7 @@ function moveActor(a, dir, speed, dt, isMimic) {
   a.stun = Math.max(0, a.stun - dt);
   a.dizzy = Math.max(0, a.dizzy - dt);
   a.rest = Math.max(0, a.rest - dt);
+  a.moodT = Math.max(0, a.moodT - dt);
   a.squash *= Math.exp(-9 * dt);
   let tx = 0, ty = 0;
   if (a.dashT > 0) {
@@ -749,7 +828,7 @@ function update(dt) {
     p.rot += p.vr * dt;
   }
   particles = particles.filter(p => p.ambient || p.t < p.life);
-  for (const f of floaters) { f.t += dt; f.y -= 46 * dt; }
+  for (const f of floaters) { f.t += dt; f.y = Math.max(ARENA.y + f.size + 12, f.y - 46 * dt); }  // never into the curtain
   floaters = floaters.filter(f => f.t < f.life);
   for (const r of rings) { r.t += dt; r.r = lerp(8, r.max, 1 - (1 - clamp(r.t / 0.45, 0, 1)) ** 3); }
   rings = rings.filter(r => r.t < 0.48);
@@ -788,7 +867,7 @@ function update(dt) {
     if (s !== lastCount) { lastCount = s; AudioEngine.tick(false); }
   }
   if (timeLeft <= 0) { timeLeft = 0; endRound(); return; }
-  AudioEngine.setIntensity(frenzy ? 2 : combo >= 4 ? 1 : 0);
+  AudioEngine.setIntensity(frenzy ? 2 : Math.max(combo, combo2) >= 4 ? 1 : 0);
 
   comboT -= dt; if (comboT <= 0) combo = 0;
   combo2T -= dt; if (combo2T <= 0) combo2 = 0;
@@ -826,7 +905,7 @@ function update(dt) {
           const force = 620 * (1 - d / p.r * 0.55);
           a.kx += Math.cos(ang) * force; a.ky += Math.sin(ang) * force;
           a.stun = Math.max(a.stun, 0.55); a.channel = 0;
-          floater(a.x, a.y - 58, 'POP!', '#ffb3a3', 24);
+          floater(a.x, a.y - 58, 'POP!', '#ffb3a3', 24); setMood(a, 'shocked', 0.45);
         }
       }
     }
@@ -851,6 +930,10 @@ function update(dt) {
     const push = (54 - bd) / 2, ux = (player.x - mimic.x) / bd, uy = (player.y - mimic.y) / bd;
     player.x += ux * push; player.y += uy * push;
     mimic.x -= ux * push; mimic.y -= uy * push;
+    for (const a of [player, mimic]) {
+      a.x = clamp(a.x, ARENA.x + 30, ARENA.x + ARENA.w - 30);
+      a.y = clamp(a.y, ARENA.y + 36, ARENA.y + ARENA.h - 26);
+    }
   }
 
   for (const orb of [...orbs]) {
@@ -1114,7 +1197,7 @@ function drawPip(c, x, y, s, o) {
   c.fillStyle = CREAM_FUR; ellipse(c, 4, 20, 14.5, 18); c.fill();
   /* arms */
   for (const [ax, p] of [[-21, Math.PI], [22, 0]]) {
-    const swing = Math.sin(ph + p) * 0.7 * sp + (o.armsUp ? -2.2 : 0.25);
+    const swing = Math.sin(ph + p) * 0.7 * sp + (o.armsUp || o.mood === 'proud' ? -2.2 : 0.25);
     c.save(); c.translate(ax, 2); c.rotate(swing * (ax < 0 ? -1 : 1) * 0.8 + (ax < 0 ? 0.5 : -0.5));
     c.fillStyle = FOX_DEEP; ellipse(c, 0, 11, 7, 13); c.fill(); outline(c, 3);
     c.fillStyle = INK; ellipse(c, 0, 22, 6.4, 6); c.fill();
@@ -1154,8 +1237,12 @@ function drawPip(c, x, y, s, o) {
   c.fillStyle = INK; ellipse(c, 8, -17, 6.4, 4.8); c.fill();
   c.fillStyle = 'rgba(255,255,255,.85)'; ellipse(c, 6, -19, 2.2, 1.5); c.fill();
   c.strokeStyle = INK; c.lineWidth = 2.6; c.lineCap = 'round';
-  c.beginPath(); c.moveTo(8, -12); c.quadraticCurveTo(8, -7, 2, -7);
-  c.moveTo(8, -12); c.quadraticCurveTo(9, -6.5, 15, -8); c.stroke();
+  if (o.mood === 'shocked') { c.beginPath(); c.arc(8, -8, 4.6, 0, TAU); c.stroke(); }
+  else if (o.mood === 'proud') { c.beginPath(); c.arc(8, -13, 8, 0.2, Math.PI - 0.2); c.stroke(); }
+  else {
+    c.beginPath(); c.moveTo(8, -12); c.quadraticCurveTo(8, -7, 2, -7);
+    c.moveTo(8, -12); c.quadraticCurveTo(9, -6.5, 15, -8); c.stroke();
+  }
   /* eyes */
   const lx = (o.lookX || 0) * f * 3.4 + 1.5, ly = (o.lookY || 0) * 2.6;
   if (o.dizzy) {
@@ -1165,9 +1252,12 @@ function drawPip(c, x, y, s, o) {
       c.moveTo(ex - 5, -36); c.lineTo(ex + 5, -26);
       c.moveTo(ex + 5, -36); c.lineTo(ex - 5, -26); c.stroke();
     }
+  } else if (!settings.calm && ((o.time || 0) % 3.7) < 0.11 && !o.mood) {
+    c.strokeStyle = INK; c.lineWidth = 3.2; c.lineCap = 'round';
+    for (const ex of [-9, 15]) { c.beginPath(); c.moveTo(ex - 6, -31); c.quadraticCurveTo(ex, -27, ex + 6, -31); c.stroke(); }
   } else {
     for (const ex of [-9, 15]) {
-      c.fillStyle = '#fffdf4'; ellipse(c, ex, -31, 7.6, 9); c.fill(); outline(c, 2.6);
+      c.fillStyle = '#fffdf4'; ellipse(c, ex, -31, 7.6, o.mood === 'shocked' ? 10.5 : 9); c.fill(); outline(c, 2.6);
       c.fillStyle = INK; ellipse(c, ex + lx, -30 + ly, 4.2, 5.6); c.fill();
       c.fillStyle = '#fff'; c.beginPath(); c.arc(ex + lx - 1.4, -33 + ly, 1.8, 0, TAU); c.fill();
     }
@@ -1275,9 +1365,13 @@ function drawMimic(c, x, y, s, o) {
       c.stroke();
     }
     c.beginPath(); c.arc(1, -10, 5, 0, TAU); c.stroke();
+  } else if (!settings.calm && ((t + 1.7) % 4.3) < 0.11 && !o.mood) {
+    c.strokeStyle = INK; c.lineWidth = 3.2; c.lineCap = 'round';
+    for (const ex of [-10, 11]) { c.beginPath(); c.moveTo(ex - 6, -34); c.quadraticCurveTo(ex, -30, ex + 6, -34); c.stroke(); }
+    c.beginPath(); c.moveTo(-5, -14); c.quadraticCurveTo(1, -9, 8, -14); c.stroke();
   } else {
     for (const ex of [-10, 11]) {
-      c.fillStyle = INK; ellipse(c, ex + lx, -34 + ly, 5.4, 8.6); c.fill();
+      c.fillStyle = INK; ellipse(c, ex + lx, -34 + ly, 5.4, o.squint ? 4.2 : o.mood === 'shocked' ? 10 : 8.6); c.fill();
       c.fillStyle = '#fff';
       c.beginPath(); c.arc(ex + lx - 1.8, -38 + ly, 2.3, 0, TAU); c.fill();
       c.beginPath(); c.arc(ex + lx + 2, -30 + ly, 1.2, 0, TAU); c.fill();
@@ -1288,7 +1382,8 @@ function drawMimic(c, x, y, s, o) {
     /* a small, knowing smile */
     c.lineWidth = 3;
     c.beginPath();
-    if (o.smug) { c.moveTo(-7, -15); c.quadraticCurveTo(3, -7, 13, -17); }
+    if (o.mood === 'shocked') { c.arc(1, -11, 4.6, 0, TAU); }
+    else if (o.smug || o.mood === 'smug') { c.moveTo(-7, -15); c.quadraticCurveTo(3, -7, 13, -17); }
     else { c.moveTo(-5, -14); c.quadraticCurveTo(1, -9, 8, -14); }
     c.stroke();
   }
@@ -1391,7 +1486,8 @@ function drawPopper(c, p) {
 }
 
 function drawThought(c) {
-  if (!prediction || state !== 'playing' || mimic.dizzy > 0) return;
+  if (!prediction || state !== 'playing' || mimic.dizzy > 0 || banner
+      || floaters.some(f => f.prio >= 2 && f.t < 0.65)) return;  // one shout at a time
   const orb = orbs.find(o => o.id === prediction.orbId);
   if (!orb) return;
   const x = clamp(mimic.x + 62, ARENA.x + 56, ARENA.x + ARENA.w - 56);
@@ -1419,12 +1515,12 @@ function drawHUD(c) {
     text(c, 'PIP', 32, portrait ? 48 : 34, F(15, 800), '#f2a7a0', 'left', 3);
     text(c, Math.round(shownScore).toLocaleString('en-GB'), 30, portrait ? 98 : 80, D(portrait ? 50 : 44), PAPER);
     const rx = portrait ? W - 32 : 946;
-    text(c, 'MIMIC', rx, portrait ? 48 : 34, F(15, 800), MINT, 'right', 3);
-    text(c, Math.round(shownScore2).toLocaleString('en-GB'), rx, portrait ? 98 : 80, D(portrait ? 50 : 44), PAPER, 'right');
+    text(c, 'MIMIC', rx, portrait ? 140 : 34, F(15, 800), MINT, 'right', 3);
+    text(c, Math.round(shownScore2).toLocaleString('en-GB'), rx, portrait ? 188 : 80, D(portrait ? 50 : 44), PAPER, 'right');
   } else {
     text(c, 'SCORE', 32, portrait ? 48 : 34, F(15, 800), MUSTARD, 'left', 3.5);
     text(c, Math.round(shownScore).toLocaleString('en-GB'), 30, portrait ? 98 : 80, D(portrait ? 52 : 46), PAPER);
-    if (best) text(c, 'BEST ' + best.toLocaleString('en-GB'), 32, portrait ? 128 : 0, F(14, 800), '#9fc3b2', 'left', 1.5);
+    if (best && portrait) text(c, 'BEST ' + best.toLocaleString('en-GB'), 32, 130, F(17, 800), '#9fc3b2', 'left', 1.5);
     if (best && !portrait) text(c, 'BEST ' + best.toLocaleString('en-GB'), 232, 34, F(14, 800), '#9fc3b2', 'left', 1.5);
   }
   /* clock */
@@ -1433,7 +1529,7 @@ function drawHUD(c) {
   c.save(); c.translate(cx, portrait ? 74 : 58); c.scale(pulse, pulse);
   text(c, String(Math.ceil(timeLeft)), 0, portrait ? 26 : 22, D(portrait ? 66 : 56), urgent ? '#ff8a70' : PAPER, 'center');
   c.restore();
-  const bw = portrait ? 300 : 330, bx = cx - bw / 2, by = portrait ? 126 : 76;
+  const bw = portrait ? 300 : 330, bx = cx - bw / 2, by = portrait ? 122 : 76;
   c.fillStyle = 'rgba(247,235,208,.18)'; rr(c, bx, by, bw, 11, 6); c.fill();
   const frac = clamp(timeLeft / ROUND_SECONDS, 0, 1);
   c.fillStyle = frenzy ? CORAL : TEAL;
@@ -1441,40 +1537,47 @@ function drawHUD(c) {
   c.strokeStyle = 'rgba(247,235,208,.5)'; c.lineWidth = 1.6; rr(c, bx, by, bw, 11, 6); c.stroke();
   const frenzyX = bx + bw * (FRENZY_AT / ROUND_SECONDS);
   c.fillStyle = MUSTARD; c.fillRect(frenzyX - 1.5, by - 4, 3, 19);
-  if (frenzy) text(c, 'FRENZY ×2', cx, by + 32, F(14, 800), '#ff8a70', 'center', 2.5);
+  if (frenzy && state !== 'ended') {
+    if (portrait) text(c, 'FRENZY ×2', cx, by + 38, F(18, 800), '#ff8a70', 'center', 2.5);
+    else text(c, 'FRENZY ×2', bx + bw + 18, by + 11, F(14, 800), '#ff8a70', 'left', 2);
+  }
 
   /* combo + dash */
-  if (mode === 'solo') {
+  if (mode === 'solo' && state !== 'ended') {
     const x = portrait ? W - 34 : 946;
     if (combo >= 2) {
       const pop = 1 + Math.max(0, comboT - 3.15) * 0.9;
-      c.save(); c.translate(x, portrait ? 62 : 52); c.scale(pop, pop); c.rotate(-0.04);
+      c.save(); c.translate(x, portrait ? 152 : 52); c.scale(pop, pop); c.rotate(-0.04);
       text(c, '×' + mult(), 0, 16, D(portrait ? 54 : 48), MUSTARD, 'right');
       c.restore();
-      text(c, combo + ' STAR COMBO', x, portrait ? 112 : 34, F(13.5, 800), '#f2c94c', 'right', 1.6);
-      c.fillStyle = 'rgba(247,235,208,.18)'; rr(c, x - 132, portrait ? 122 : 74, 132, 8, 4); c.fill();
-      c.fillStyle = MUSTARD; rr(c, x - 132, portrait ? 122 : 74, 132 * clamp(comboT / 3.4, 0, 1), 8, 4); c.fill();
+      text(c, combo + ' STAR COMBO', x, portrait ? 196 : 34, F(portrait ? 17 : 13.5, 800), '#f2c94c', 'right', 1.6);
+      c.fillStyle = 'rgba(247,235,208,.18)'; rr(c, x - 132, portrait ? 182 : 74, 132, 8, 4); c.fill();
+      c.fillStyle = MUSTARD; rr(c, x - 132, portrait ? 182 : 74, 132 * clamp(comboT / 3.4, 0, 1), 8, 4); c.fill();
     } else {
-      text(c, 'COMBO', x, portrait ? 48 : 34, F(15, 800), '#9fc3b2', 'right', 3);
-      text(c, '×1', x, portrait ? 98 : 80, D(40), 'rgba(247,235,208,.55)', 'right');
+      text(c, 'COMBO', x, portrait ? 140 : 34, F(portrait ? 18 : 15, 800), '#9fc3b2', 'right', 3);
+      text(c, '×1', x, portrait ? 186 : 80, D(40), 'rgba(247,235,208,.55)', 'right');
     }
   }
 }
 
 function drawHeatmap(c, x, y, w, h) {
-  const max = Math.max(1, ...model.zoneVisits);
+  const heat = zoneHeat();                       // decayed scorer data, see zoneHeat()
+  const total = heat.reduce((a, b) => a + b, 0);
+  const max = Math.max(...heat);
   const gap = 5, cw = (w - gap * 2) / 3, ch = (h - gap * 2) / 3;
   for (let j = 0; j < 3; j++) for (let i = 0; i < 3; i++) {
-    const v = model.zoneVisits[j * 3 + i] / max;
+    const v = max ? heat[j * 3 + i] / max : 0;
     const cx = x + i * (cw + gap), cy = y + j * (ch + gap);
-    c.fillStyle = model.samples
+    c.fillStyle = total
       ? 'rgba(' + Math.round(lerp(241, 233, v)) + ',' + Math.round(lerp(221, 79, v)) + ',' + Math.round(lerp(182, 55, v)) + ',1)'
       : '#f1ddb6';
     rr(c, cx, cy, cw, ch, 8); c.fill();
     c.strokeStyle = 'rgba(23,37,43,.55)'; c.lineWidth = 2; c.stroke();
-    if (model.zoneVisits[j * 3 + i]) {
-      text(c, String(model.zoneVisits[j * 3 + i]), cx + cw / 2, cy + ch / 2 + 7,
-           F(19, 800), v > 0.55 ? '#fff7e6' : '#7a5a33', 'center');
+    if (heat[j * 3 + i]) {
+      /* share of the decayed table, not a fake integer count */
+      const pct = heat[j * 3 + i] / total * 100;
+      text(c, pct < 0.5 ? '<1%' : Math.round(pct) + '%', cx + cw / 2, cy + ch / 2 + 6,
+           F(16, 800), v > 0.55 ? '#fff7e6' : '#7a5a33', 'center');
     }
   }
   /* where you are standing right now */
@@ -1488,24 +1591,42 @@ function drawPanel(c) {
   const orb = prediction && orbs.find(o => o.id === prediction.orbId);
   const conf = prediction ? Math.round(prediction.confidence * 100) : 0;
   const notes = mimicNotes();
+  if (state === 'ended' && stats) {
+    /* curtain call, not last round's guess left pinned to the board */
+    const cx = P.x + P.w / 2, big = portrait ? 30 : 26;
+    text(c, 'CURTAIN CALL', cx, P.y + 58, D(big), CORAL_DARK, 'center', 2);
+    text(c, 'what the moth learned', cx, P.y + 90, F(portrait ? 20 : 15, 700), '#6b5c40', 'center');
+    const rows = [
+      ['Read you', stats.resolved ? Math.round(stats.read / stats.resolved * 100) + '%' : '—'],
+      ['Fooled it', stats.fooled + '×'], ['Pots snatched', stats.snatched + '×'],
+      ['Choices studied', String(model.samples)],
+    ];
+    rows.forEach(([k, v], i) => {
+      const y = P.y + 140 + i * (portrait ? 38 : 52);
+      text(c, k, P.x + 34, y, F(portrait ? 21 : 16, 700), '#5c5140');
+      text(c, v, P.x + P.w - 34, y, F(portrait ? 24 : 19, 800), PINE, 'right');
+    });
+    if (!portrait) drawHeatmap(c, P.x + 52, P.y + 368, P.w - 104, 110);
+    return;
+  }
 
   if (portrait) {
-    text(c, "THE MIMIC'S BRAIN", P.x + 58, P.y + 46, D(25), PINE, 'left', 0.5);
-    text(c, 'learned from you, live', P.x + 30, P.y + 72, F(16, 700), '#7a6a4d');
+    text(c, "THE MIMIC'S BRAIN", P.x + 58, P.y + 48, D(28), PINE, 'left', 0.5);
+    text(c, 'learned from you, live', P.x + 30, P.y + 78, F(20, 700), '#6b5c40');
     if (orb) {
-      c.fillStyle = orb.colour.hex; starPath(c, P.x + 62, P.y + 140, 30, -Math.PI / 2); c.fill();
+      c.fillStyle = orb.colour.hex; starPath(c, P.x + 64, P.y + 150, 32, -Math.PI / 2); c.fill();
       c.strokeStyle = INK; c.lineWidth = 3; c.lineJoin = 'round'; c.stroke();
-      text(c, conf + '%', P.x + 108, P.y + 140, D(46), CORAL_DARK);
-      text(c, 'sure you take it', P.x + 108, P.y + 168, F(16, 700), '#7a6a4d');
+      text(c, conf + '%', P.x + 112, P.y + 152, D(50), CORAL_DARK);
+      text(c, 'sure you take it', P.x + 112, P.y + 184, F(20, 700), '#6b5c40');
     }
     text(c, stats ? 'Read you ' + stats.read + ' of ' + stats.resolved + '  ·  Fooled ' + stats.fooled : '',
-         P.x + 30, P.y + 228, F(19, 800), PINE);
-    drawHeatmap(c, P.x + 330, P.y + 52, 170, 170);
-    text(c, 'WHERE YOU GO', P.x + 415, P.y + 250, F(13.5, 800), '#7a6a4d', 'center', 2);
+         P.x + 30, P.y + 246, F(23, 800), PINE);
+    drawHeatmap(c, P.x + 338, P.y + 58, 164, 164);
+    text(c, 'WHERE YOU GO LATELY', P.x + 420, P.y + 274, F(14, 800), '#6b5c40', 'center', 1);
     notes.slice(0, 4).forEach((n, i) => {
-      const y = P.y + 72 + i * 46;
-      text(c, n.label, P.x + 528, y, F(15.5, 700), '#5c5140');
-      text(c, n.value, P.x + 528, y + 24, F(19, 800), n.hex || PINE);
+      const y = P.y + 66 + i * 56;
+      text(c, n.label, P.x + 528, y, F(20, 700), '#5c5140');
+      text(c, n.value, P.x + 528, y + 30, F(24, 800), n.hex || PINE);
     });
     return;
   }
@@ -1513,13 +1634,13 @@ function drawPanel(c) {
   const cx = P.x + P.w / 2;
   text(c, "THE MIMIC'S", cx, P.y + 52, D(26), PINE, 'center', 0.5);
   text(c, 'BRAIN', cx, P.y + 88, D(40), CORAL_DARK, 'center', 4);
-  text(c, 'learned from you, live', cx, P.y + 114, F(15, 700), '#7a6a4d', 'center');
+  text(c, 'learned from you, live', cx, P.y + 114, F(15, 700), '#6b5c40', 'center');
 
   /* its current guess */
   const gy = P.y + 124;
   c.fillStyle = '#fff6e0'; rr(c, P.x + 24, gy, P.w - 48, 118, 16); c.fill();
   c.strokeStyle = 'rgba(23,37,43,.7)'; c.lineWidth = 2.4; c.stroke();
-  text(c, 'ITS GUESS', P.x + 42, gy + 30, F(13.5, 800), '#7a6a4d', 'left', 2.4);
+  text(c, 'ITS GUESS', P.x + 42, gy + 30, F(13.5, 800), '#6b5c40', 'left', 2.4);
   if (orb) {
     c.strokeStyle = CORAL_DARK; c.lineWidth = 3.4; c.setLineDash([7, 6]);
     c.lineDashOffset = settings.calm ? 0 : -clock * 26;
@@ -1527,7 +1648,7 @@ function drawPanel(c) {
     c.fillStyle = orb.colour.hex; starPath(c, P.x + 74, gy + 68, 21, -Math.PI / 2); c.fill();
     c.strokeStyle = INK; c.lineWidth = 2.8; c.lineJoin = 'round'; c.stroke();
     text(c, conf + '%', P.x + 122, gy + 74, D(42), CORAL_DARK);
-    text(c, 'sure', P.x + 124, gy + 95, F(14.5, 700), '#7a6a4d');
+    text(c, 'sure', P.x + 124, gy + 95, F(14.5, 700), '#6b5c40');
     /* confidence gauge */
     c.fillStyle = '#e6d3a8'; rr(c, P.x + 42, gy + 101, P.w - 84, 9, 5); c.fill();
   }
@@ -1538,12 +1659,12 @@ function drawPanel(c) {
 
   /* heatmap */
   const hy = gy + 146;
-  text(c, 'WHERE YOU GO', cx, hy, F(13.5, 800), '#7a6a4d', 'center', 2.4);
+  text(c, 'WHERE YOU GO LATELY', cx, hy, F(13.5, 800), '#6b5c40', 'center', 1.6);
   drawHeatmap(c, P.x + 52, hy + 13, P.w - 104, 110);
 
   /* field notes */
   let ny = hy + 154;
-  text(c, 'FIELD NOTES ON YOU', cx, ny, F(13.5, 800), '#7a6a4d', 'center', 2.4);
+  text(c, 'FIELD NOTES ON YOU', cx, ny, F(13.5, 800), '#6b5c40', 'center', 2.4);
   ny += 10;
   notes.forEach(n => {
     ny += 25;
@@ -1561,7 +1682,7 @@ function drawPanel(c) {
 
   if (stats) {
     text(c, 'READ YOU  ' + stats.read + ' / ' + stats.resolved, cx, P.y + P.h - 40, F(16, 800), PINE, 'center', 1.2);
-    text(c, model.samples + ' ' + choiceWord(model.samples) + ' studied · remembers you', cx, P.y + P.h - 17, F(13.5, 700), '#7a6a4d', 'center');
+    text(c, model.samples + ' ' + choiceWord(model.samples) + ' studied', cx, P.y + P.h - 17, F(13.5, 700), '#6b5c40', 'center');
   }
 }
 
@@ -1593,7 +1714,7 @@ function actorOpts(a, extra) {
   const sp = clamp(Math.hypot(a.vx, a.vy) / 380, 0, 1);
   return Object.assign({ facing: a.facing, phase: a.phase, lookX: a.lookX, lookY: a.lookY,
     squash: a.squash, speed: sp, time: clock, lean: clamp(a.vx / 2600, -0.16, 0.16),
-    dizzy: a.dizzy > 0 || a.stun > 0 }, extra || {});
+    dizzy: a.dizzy > 0 || a.stun > 0, mood: a.moodT > 0 ? a.mood : '' }, extra || {});
 }
 
 function drawArena(c) {
@@ -1603,6 +1724,25 @@ function drawArena(c) {
   drawPanel(c);
   c.save();
   if (shake && !settings.calm) c.translate(rand(-shake, shake), rand(-shake, shake));
+  /* the tent notices: a fat pot earns a spotlight, frenzy lights the bulbs.
+     Flat riso shapes only — no glow, nothing over the stars' faces. */
+  if (state !== 'ended' && pot >= 500 && prediction) {
+    const g = orbs.find(o => o.id === prediction.orbId);
+    if (g) {
+      c.fillStyle = 'rgba(242,183,5,.16)';
+      c.beginPath(); c.moveTo(g.x - 14, ARENA.y + 8); c.lineTo(g.x + 14, ARENA.y + 8);
+      c.lineTo(g.x + 78, g.y + 34); c.lineTo(g.x - 78, g.y + 34); c.closePath(); c.fill();
+      c.fillStyle = 'rgba(242,183,5,.22)'; ellipse(c, g.x, g.y + 34, 80, 17); c.fill();
+    }
+  }
+  if (frenzy && state !== 'ended') {
+    for (let x = ARENA.x + 29, i = 0; x < ARENA.x + ARENA.w - 10; x += 46, i++) {
+      const on = settings.calm || ((clock * 2 + i) % 2) < 1;
+      c.fillStyle = on ? MUSTARD : CORAL;
+      c.beginPath(); c.arc(x, ARENA.y + 27, on ? 7 : 5, 0, TAU); c.fill();
+      c.strokeStyle = INK; c.lineWidth = 1.8; c.stroke();
+    }
+  }
   for (const p of poppers) drawPopper(c, p);
   for (const r of rings) {
     c.save(); c.globalAlpha = clamp(1 - r.t / 0.48, 0, 1) * 0.85;
@@ -1629,25 +1769,29 @@ function drawArena(c) {
   }
   const drawP = () => drawPip(c, player.x, player.y, 1.0, actorOpts(player));
   const drawM = () => drawMimic(c, mimic.x, mimic.y, 0.86,
-    actorOpts(mimic, { reaching: mimic.channel > 0, smug: prediction && prediction.confidence > 0.62 }));
+    actorOpts(mimic, { reaching: mimic.channel > 0, smug: prediction && prediction.confidence > 0.62,
+      squint: prediction && prediction.confidence > 0.72 && state === 'playing' }));
   if (player.y < mimic.y) { drawP(); drawM(); } else { drawM(); drawP(); }
   drawThought(c);
-  if (prediction && state !== 'ended') {
+  drawParticles(c);
+  drawFloaters(c);
+  if (prediction && state !== 'ended') {   // the guess outranks every shout
     const g = orbs.find(o => o.id === prediction.orbId);
     if (g) drawGuessTag(c, g, true);
   }
-  drawParticles(c);
-  drawFloaters(c);
   c.restore();
 
   if (hintT > 0 && state === 'playing') {
     const a = clamp(hintT / 0.6, 0, 1);
     c.save(); c.globalAlpha = a;
-    const msg = mode === 'versus' ? 'Dashed ring = the guess. Fooling it builds a pot — race for it!'
-                                  : 'Fool its guess to build the pot — then snatch the ring!';
+    const msg = portrait ? 'Fool its guess — snatch the pot!'
+      : mode === 'versus' ? 'Dashed ring = the guess. Fooling it builds a pot — race for it!'
+                          : 'Fool its guess to build the pot — then snatch the ring!';
     c.font = F(portrait ? 21 : 19, 800);
     const w = c.measureText(msg).width + 52;
-    const x = ARENA.x + ARENA.w / 2, y = ARENA.y + ARENA.h - 26;
+    const x = portrait ? ARENA.x + w / 2 + 12 : ARENA.x + ARENA.w / 2;  // clear of DASH
+    const lowBusy = orbs.some(o => o.y > ARENA.y + ARENA.h - 78);
+    const y = lowBusy && !orbs.some(o => o.y < ARENA.y + 86) ? ARENA.y + 40 : ARENA.y + ARENA.h - 26;
     c.fillStyle = INK; rr(c, x - w / 2, y - 24, w, 44, 22); c.fill();
     c.fillStyle = MUSTARD; c.beginPath(); c.arc(x - w / 2 + 26, y - 2, 7, 0, TAU); c.fill();
     text(c, msg, x + 12, y + 5, F(portrait ? 21 : 19, 800), '#fff7e6', 'center');
@@ -1683,7 +1827,7 @@ function drawArena(c) {
     c.lineWidth = 20; c.strokeStyle = INK; c.strokeText(String(n), 0, 54);
     c.fillStyle = MUSTARD; c.fillText(String(n), 0, 54);
     c.restore();
-    text(c, model.samples >= 3 ? 'It remembers ' + model.samples + ' of your ' + choiceWord(model.samples) + '.' : 'It has never met you. Yet.',
+    text(c, model.samples >= 3 ? 'Studied ' + model.samples + ' ' + choiceWord(model.samples) + '. Recent habits count most.' : 'It has never met you. Yet.',
          ARENA.x + ARENA.w / 2, ARENA.y + ARENA.h / 2 + 118, F(21, 800), '#fff7e6', 'center');
   }
 }
@@ -1714,13 +1858,16 @@ function drawMenu(c) {
     { x: W / 2 + (portrait ? 90 : 250), y: fy + 4, colour: STAR_COLOURS[1], wob: 3.4, born: -9, gold: false },
   ];
   for (const o of demoStars) drawStar(c, o, o.colour === STAR_COLOURS[1]);
-  drawGuessTag(c, demoStars[1], false);
+  const look = (x, y, dx, dy) => gaze
+    ? { lookX: clamp((gaze.x - x) / 320, -1, 1), lookY: clamp((gaze.y - y) / 260, -1, 1) }
+    : { lookX: dx, lookY: dy };
   drawPip(c, px, fy - 30 + (settings.calm ? 0 : Math.abs(Math.sin(clock * 2.4)) * -10), s,
-    { facing: 1, phase: clock * 7, time: clock, speed: 0.55, lookX: 0.8, lookY: -0.2, armsUp: Math.sin(clock * 2.4) > 0.4 });
+    { facing: 1, phase: clock * 7, time: clock, speed: 0.55, ...look(px, fy - 30, 0.8, -0.2), armsUp: Math.sin(clock * 2.4) > 0.4 });
   drawMimic(c, mx, fy - 46, s,
-    { facing: -1, time: clock, speed: 0.3, lookX: -0.8, lookY: 0.1, smug: true, reaching: Math.sin(clock * 1.6) > 0.2 });
-  text(c, 'PIP', px, fy + 62, F(16, 800), '#7a5a33', 'center', 3);
-  text(c, 'THE MIMIC', mx, fy + 62, F(16, 800), '#7a5a33', 'center', 3);
+    { facing: -1, time: clock, speed: 0.3, ...look(mx, fy - 46, -0.8, 0.1), smug: true, reaching: Math.sin(clock * 1.6) > 0.2 });
+  drawGuessTag(c, demoStars[1], false);
+  text(c, 'PIP', px, fy + 62, F(16, 800), '#5c3a1a', 'center', 3);
+  text(c, 'THE MIMIC', mx, fy + 62, F(16, 800), '#5c3a1a', 'center', 3);
   drawParticles(c);
 }
 
@@ -1736,11 +1883,12 @@ function refreshMenuNotes() {
   $('memoryNote').hidden = !remembers;
   $('forgetBtn').hidden = !remembers;
   if (remembers) $('memoryNote').textContent =
-    'It remembers ' + model.samples + ' of your ' + choiceWord(model.samples) + ' (only on this device).';
+    'It has studied ' + model.samples + ' of your ' + choiceWord(model.samples) + ' — recent habits count most (only on this device).';
   $('bestNote').hidden = !best;
   if (best) $('bestNote').textContent = 'BEST ' + best.toLocaleString('en-GB');
   $('calmToggle').checked = settings.calm;
   $('calmToggle2').checked = settings.calm;
+  if (matchMedia('(pointer: coarse)').matches) $('playVersus').textContent = '2 players (keyboard)';
   $('muteBtn').setAttribute('aria-label', settings.muted ? 'Unmute sound' : 'Mute sound');
 }
 function toggleMute() {
@@ -1805,7 +1953,7 @@ $('dashBtn').addEventListener('pointerdown', e => {
   tryDash(player, inputVector('p1'));
 });
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden && state === 'playing') pauseGame();
+  if (document.hidden && (state === 'playing' || state === 'countdown')) pauseGame();
 });
 
 /* ---------------- main loop ---------------- */
@@ -1818,7 +1966,7 @@ function frame(now) {
   if (rawDt > 0 && rawDt < 0.25) { frameTimes.push(rawDt); if (frameTimes.length > 240) frameTimes.shift(); }
   if (hitstop > 0) { hitstop -= dt; dt *= 0.18; }
   if (state !== 'paused') {
-    let rest = dt;                       // fixed-size substeps: no tunnelling, no slow motion
+    let rest = dt;                       // capped substeps: no tunnelling; below ~8 fps time honestly slows
     while (rest > 0) { const h = Math.min(rest, 1 / 60); update(h); rest -= h; }
   }
 
@@ -1846,13 +1994,16 @@ if (params.has('test') || params.has('record')) {
         rawConfidence: prediction.rawConfidence, offered: prediction.offered.map(o => o.id),
         ranks: prediction.ranks },
       stats: stats && { ...stats },
-      samples: model.samples, best, muted: settings.muted, calm: settings.calm,
+      samples: model.samples, effSamples: model.effSamples,
+      zoneVisits: [...model.zoneVisits], zoneHeat: zoneHeat(), panel: { ...PANEL }, floaters: floaters.map(f => ({ x: f.x, y: f.y, w: f.w, text: f.text })), best, muted: settings.muted, calm: settings.calm,
       arena: { ...ARENA }, W, H,
       fps: frameTimes.length ? Math.round(frameTimes.length / frameTimes.reduce((a, b) => a + b, 0)) : 0,
       frameMsP95: frameTimes.length
         ? +(frameTimes.slice().sort((a, b) => a - b)[Math.floor(frameTimes.length * 0.95)] * 1000).toFixed(2) : 0,
     }),
     setTime: s => { timeLeft = s; },
+    model: () => JSON.parse(JSON.stringify(model)),
+    shout: (x, y, t, prio) => floater(x, y, t, MUSTARD, 31, prio),
     resultTitleFor,
     start: m => startRound(m || 'solo'),
     audioStream: () => AudioEngine.stream(),

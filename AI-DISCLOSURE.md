@@ -49,6 +49,17 @@ game's central mechanic, not a decoration:
   shrunk toward chance when it has seen little of you and then calibrated
   against its own track record of past guesses; it is an honest running
   estimate, not a guaranteed probability.
+- Its predictive counts **forget slowly** (multiplied by 0.96 per choice, so
+  roughly the last 25 choices are in charge). The brain panel shows that
+  decayed state — its "where you go lately" heatmap is the scorer's own
+  transition table summarised by destination, as percentages, not a lifetime
+  tally; only the "choices studied" counter is a lifetime total, and it is
+  worded that way. That change came from an offline benchmark against
+  synthetic players — not human testers — in which a purely cumulative model
+  kept outvoting a player who changed strategy; a drift detector and online
+  logistic regression were tested and rejected, the latter partly because its
+  confidence stayed high while it was always wrong. No synthetic number is
+  claimed as human performance.
 - It trains **live, only on your own choices in this browser**. Every guess
   is shown before you move (dashed ring + confidence percentage), so you can
   watch it get better — and punish it for being right about you.

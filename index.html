@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Fool the Mimic! — a 75-second mind game</title>
 <meta name="description" content="A mirror-moth is learning your habits in real time. Grab the stars, break your patterns, and fool the Mimic. An original 75-second arcade party game for one or two players.">
 <meta name="theme-color" content="#123b36">
@@ -11,7 +11,7 @@
 </head>
 <body>
 <main id="stage" aria-label="Fool the Mimic game">
-  <canvas id="game" aria-label="Game arena. Use W A S D or the arrow keys to move, Space to dash, P to pause."></canvas>
+  <canvas id="game" role="img" aria-label="Game arena. Use W A S D or the arrow keys to move, Space to dash, P to pause."></canvas>
 
   <div id="topButtons" hidden>
     <button id="pauseBtn" type="button" aria-label="Pause game" title="Pause (P)">&#10073;&#10073;</button>
@@ -81,6 +81,7 @@
       <p class="new-best" id="newBest" hidden>New personal best</p>
       <dl class="stat-grid" id="statGrid"></dl>
       <p class="mimic-verdict" id="mimicVerdict"></p>
+      <p class="ticket" id="ticket"></p>
       <div class="card-actions">
         <button id="againBtn" class="btn btn-primary" type="button">Again! <kbd>R</kbd></button>
         <button id="titleBtn" class="btn btn-ghost dark" type="button">Title</button>

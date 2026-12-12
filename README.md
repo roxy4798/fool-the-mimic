@@ -23,9 +23,12 @@ star it is guarding and you can snatch the pot. Be predictable and its
 confidence — and its speed — will be waiting for you.
 
 The Mimic learns from you, live, and shows its working in the brain panel
-beside the ring: where you tend to go, whether you always take the nearest
+beside the ring: where you go lately (the heatmap is the scorer's own
+decayed transition table, summarised by destination — not a lifetime tally),
+whether you always take the nearest
 star (or always the second-nearest), your favourite colour, your left/right
-drift, your gold rush. It remembers you between rounds — on your device only —
+drift, your gold rush. It also forgets slowly — old habits fade a little with
+every choice, so changing how you play really does change its mind. It remembers you between rounds — on your device only —
 and the title screen will happily make it forget you.
 
 ## How to play
@@ -68,7 +71,7 @@ python3 -m http.server 8000
 # then visit http://localhost:8000
 ```
 
-Three files: `index.html`, `style.css`, `game.js` — about 104 KB in total,
+Three files: `index.html`, `style.css`, `game.js` — about 114 KB in total,
 zero external assets, and no external requests beyond those three files. All art is drawn procedurally on
 a 2D canvas; all music and sound is synthesised with WebAudio.
 
